@@ -1776,14 +1776,18 @@
       const [visible, setVisible] = useState(false);
 
       useEffect(() => {
+        let hideFadeTimer = null;
         const showTimer = setTimeout(() => setVisible(true), 10);
         const hideTimer = setTimeout(() => {
           setVisible(false);
-          setTimeout(onClose, 250);
+          hideFadeTimer = setTimeout(() => {
+            if (typeof onClose === 'function') onClose();
+          }, 250);
         }, 3200);
         return () => {
           clearTimeout(showTimer);
           clearTimeout(hideTimer);
+          if (hideFadeTimer) clearTimeout(hideFadeTimer);
         };
       }, [message, type, onClose]);
 
@@ -1804,6 +1808,45 @@
         </div>
       `;
     };
+
+    // --- Error Boundary for Runtime Stability ---
+    class ErrorBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { hasError: false, errorMessage: '' };
+      }
+
+      static getDerivedStateFromError(error) {
+        return {
+          hasError: true,
+          errorMessage: error && error.message ? error.message : 'Unexpected rendering error'
+        };
+      }
+
+      render() {
+        if (this.state.hasError) {
+          return html`
+            <div className="min-h-screen flex items-center justify-center p-6 bg-slate-950 text-slate-100">
+              <div className="max-w-md w-full rounded-3xl bg-slate-900 border border-rose-500/40 p-6 text-center shadow-2xl">
+                <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center mx-auto mb-3">
+                  <${Icon} name="AlertCircle" className="w-6 h-6" />
+                </div>
+                <h2 className="text-lg font-extrabold text-white mb-1">Recovered from UI Error</h2>
+                <p className="text-xs text-slate-400 mb-4">${this.state.errorMessage}</p>
+                <button
+                  type="button"
+                  onClick=${() => this.setState({ hasError: false, errorMessage: '' })}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                >
+                  Reload View
+                </button>
+              </div>
+            </div>
+          `;
+        }
+        return this.props.children;
+      }
+    }
 
     // --- Main Application ---
     function App() {
@@ -1911,6 +1954,16 @@
       const [bulkCountdown, setBulkCountdown] = useState(null);
       const bulkTimerRef = useRef(null);
 
+      // Cleanup bulk countdown timer on unmount
+      useEffect(() => {
+        return () => {
+          if (bulkTimerRef.current) {
+            clearInterval(bulkTimerRef.current);
+            bulkTimerRef.current = null;
+          }
+        };
+      }, []);
+
       const [lastUsedType, setLastUsedType] = useState(() => {
         try {
           const saved = localStorage.getItem('lastUsedTaskType');
@@ -1980,7 +2033,81 @@
       const [singleDate, setSingleDate] = useState(() => getTodayISO());
       const [draggedTicket, setDraggedTicket] = useState(null);
 
+      // Helper to persist tickets & trash safely to both TicketFlowDB (IndexedDB) and localStorage
+      const persistCollection = useCallback(async (dbKey, lsKey, items) => {
+        try {
+          await TicketFlowDB.set(dbKey, items);
+        } catch {}
+        try {
+          localStorage.setItem(lsKey, JSON.stringify(items));
+        } catch {}
+      }, []);
+
       // Hydrate large ticket history from IndexedDB
+      useEffect(() => {
+        let active = true;
+        Promise.all([
+          TicketFlowDB.get('nasir_work_tickets'),
+          TicketFlowDB.get('nasir_work_trash')
+        ]).then(([dbTickets, dbTrash]) => {
+          if (!active) return;
+          if (Array.isArray(dbTickets) && dbTickets.length > 0) {
+            setTickets(dbTickets);
+          }
+          if (Array.isArray(dbTrash) && dbTrash.length > 0) {
+            const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+            setTrashedTickets(dbTrash.filter(item => !item.deletedAt || item.deletedAt >= cutoff));
+          }
+          dbHydratedRef.current = true;
+        }).catch(() => {
+          dbHydratedRef.current = true;
+        });
+        return () => { active = false; };
+      }, []);
+
+      useEffect(() => {
+        if (!dbHydratedRef.current) return;
+        persistCollection('nasir_work_tickets', 'nasir_work_tickets', tickets);
+      }, [tickets, persistCollection]);
+
+      useEffect(() => {
+        if (!dbHydratedRef.current) return;
+        persistCollection('nasir_work_trash', 'nasir_work_trash', trashedTickets);
+      }, [trashedTickets, persistCollection]);
+
+      useEffect(() => {
+        let active = true;
+        Promise.all([
+          TicketFlowDB.get('nasir_work_tickets'),
+          TicketFlowDB.get('nasir_work_trash')
+        ]).then(([dbTickets, dbTrash]) => {
+          if (!active) return;
+          if (Array.isArray(dbTickets) && dbTickets.length > 0) {
+            setTickets(dbTickets);
+          }
+          if (Array.isArray(dbTrash) && dbTrash.length > 0) {
+            const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+            setTrashedTickets(dbTrash.filter(item => !item.deletedAt || item.deletedAt >= cutoff));
+          }
+          dbHydratedRef.current = true;
+        }).catch(() => {
+          dbHydratedRef.current = true;
+        });
+        return () => { active = false; };
+      }, []);
+
+      useEffect(() => {
+        if (!dbHydratedRef.current) return;
+        TicketFlowDB.set('nasir_work_tickets', tickets);
+        try { localStorage.setItem('nasir_work_tickets', JSON.stringify(tickets)); } catch {}
+      }, [tickets]);
+
+      useEffect(() => {
+        if (!dbHydratedRef.current) return;
+        TicketFlowDB.set('nasir_work_trash', trashedTickets);
+        try { localStorage.setItem('nasir_work_trash', JSON.stringify(trashedTickets)); } catch {}
+      }, [trashedTickets]);
+
       useEffect(() => {
         const isDarkTheme = theme !== 'coffee';
         document.documentElement.classList.toggle('dark', isDarkTheme);
@@ -4528,8 +4655,7 @@
                         <a
                           key=${link.label}
                           href=${link.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          onClick=${() => setShowLinksDropdown(false)}
                           className="flex items-center gap-2.5 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-700/60"
                         >
                           <${Icon} name="Globe" className="w-3.5 h-3.5 text-blue-500" />
@@ -4952,7 +5078,7 @@
                     Reject <kbd className="text-[10px] bg-slate-100 dark:bg-slate-800 border px-1 rounded text-slate-500">ESC</kbd>
                   </button>
                   <button
-                    onClick=${() => commitTicketEntry(duplicateConfirmData.ticketNo, duplicateConfirmData.selectedType, duplicateConfirmData.note || '', false, duplicateConfirmData.flagged)}
+                    onClick=${() => commitTicketEntry(duplicateConfirmData.ticketNo, duplicateConfirmData.selectedType, duplicateConfirmData.note || '', false, duplicateConfirmData.flagged, duplicateConfirmData.remainingBulkQueue ?? null)}
                     className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm shadow-xs transition-colors flex items-center justify-center gap-1.5"
                     title="Press Enter to confirm"
                   >
@@ -5150,7 +5276,7 @@
     }
 
     const root = ReactDOM.createRoot(document.getElementById("root"));
-    root.render(html`<${App} />`);
+    root.render(html`<${ErrorBoundary}><${App} /><//>`);
   </script>
 </body>
 </html>
